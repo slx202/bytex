@@ -98,6 +98,26 @@ public sealed class RecoveryBoundaryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("Start")]
+    [InlineData("End")]
+    public async Task Check_reports_an_incorrect_manifest_range_even_when_the_segment_bytes_are_intact(string bound)
+    {
+        MemoryObjectStore store = new();
+        MarketArchive archive = new(store);
+        await archive.WriteQuoteTicksAsync([Sample.Quote(1), Sample.Quote(2), Sample.Quote(3)]);
+        ArchiveSegment segment = Assert.Single(archive.Segments("quotes", Sample.Btc.Value));
+        string key = Assert.Single(store.List("quotes"), o => o.Key.Contains("/commits/", StringComparison.Ordinal)).Key;
+        JsonObject manifest = JsonNode.Parse(store.ReadText(key))!.AsObject();
+        manifest["Segments"]![0]![bound] = Sample.At(2).Value;
+        await store.WriteTextAsync(key, manifest.ToJsonString());
+
+        CatalogProblem problem = Assert.Single(archive.Check());
+
+        Assert.Equal(Path.GetFileName(segment.ObjectKey), problem.File);
+        Assert.Contains("range", problem.Detail, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
     [InlineData("Segments")]
     [InlineData("ObjectKey")]
     [InlineData("Replaces")]

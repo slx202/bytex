@@ -572,9 +572,9 @@ public sealed class MarketArchive
                     foreach (ArchiveSegment segment in Segments(kind, key))
                     {
                         using Stream stream = _journal.OpenVerifiedAsync(segment, CancellationToken.None).GetAwaiter().GetResult();
-                        if (RowsIn(segment.ObjectKey) != segment.Rows)
+                        if (CheckMetadataAsync(stream, segment).GetAwaiter().GetResult() is { } detail)
                         {
-                            problems.Add(new CatalogProblem(label, key, NameOf(segment.ObjectKey), "Segment row count differs from its manifest."));
+                            problems.Add(new CatalogProblem(label, key, NameOf(segment.ObjectKey), detail));
                         }
                         ranges.Add((NameOf(segment.ObjectKey), segment.Start, segment.End));
                     }
@@ -602,6 +602,33 @@ public sealed class MarketArchive
         }
 
         return problems;
+    }
+
+    private static async Task<string?> CheckMetadataAsync(Stream stream, ArchiveSegment segment)
+    {
+        const string WrongCount = "Segment row count differs from its manifest.";
+        await using Parquet.ParquetReader reader = await Parquet.ParquetReader.CreateAsync(stream).ConfigureAwait(false);
+        if (reader.Metadata?.NumRows != segment.Rows) { return WrongCount; }
+
+        // The manifest drives range pruning. Check it against the actual column in the verified object.
+        var field = reader.Schema.GetDataFields().FirstOrDefault(f => f.Name == nameof(QuoteRow.CreatedTime));
+        if (field is null) { return "Segment has no CreatedTime column."; }
+
+        long[] times = new long[segment.Rows];
+        int offset = 0;
+        for (int i = 0; i < reader.RowGroupCount; i++)
+        {
+            using var group = reader.OpenRowGroupReader(i);
+            if (group.RowCount < 0 || group.RowCount > times.Length - offset) { return WrongCount; }
+            int count = (int)group.RowCount;
+            await group.ReadAsync<long>(field, times.AsMemory(offset, count)).ConfigureAwait(false);
+            offset += count;
+        }
+
+        if (offset != times.Length) { return WrongCount; }
+        return times.Min() == segment.Start && times.Max() == segment.End
+            ? null
+            : "Segment CreatedTime range differs from its manifest.";
     }
 
     /// <summary>
